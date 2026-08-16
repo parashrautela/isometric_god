@@ -1,0 +1,1334 @@
+'use client';
+
+import React, { useState, useMemo, useRef, useEffect, useCallback } from 'react';
+import {
+  Shape,
+  ToolMode,
+  DragState,
+  HandleType,
+  Point2D,
+  Point3D,
+  ProjectedShape,
+  IsometricProjectionConfig,
+  MarqueeSelection,
+} from '@/lib/isometric/types';
+import {
+  DEFAULT_ANGLE_DEG,
+  projectPoint3D,
+} from '@/lib/isometric/projection';
+import {
+  screenToWorldPoint,
+  screenDeltaToWorldDelta,
+  screenDeltaToHeightDelta,
+  clientToSvgPoint,
+} from '@/lib/isometric/coordinates';
+import {
+  projectShape,
+  projectAllShapes,
+  downloadSvg,
+  downloadPng,
+} from '@/lib/isometric/export';
+import {
+  HistoryState,
+  initHistory,
+  pushHistory,
+  undoHistory,
+  redoHistory,
+  canUndo as checkCanUndo,
+  canRedo as checkCanRedo,
+} from '@/lib/isometric/history';
+import {
+  loadCanvasState,
+  saveCanvasStateDebounced,
+  clearCanvasState,
+  flushPendingSave,
+} from '@/lib/isometric/storage';
+import {
+  bringForward,
+  sendBackward,
+  bringToFront,
+  sendToBack,
+  moveLayer,
+  toggleShapeVisibility,
+} from '@/lib/isometric/z-index';
+import {
+  duplicateShapes,
+  copyShapes,
+  pasteShapes,
+  nudgeShapes,
+  isMarqueeIntersectingAABB,
+} from '@/lib/isometric/clipboard';
+import CanvasToolbar from './CanvasToolbar';
+import ShapeHandles from './ShapeHandles';
+import EmptyCanvasHint from './EmptyCanvasHint';
+import LayersPanel from './LayersPanel';
+import StylingPanel from './StylingPanel';
+
+// Starter scene using authentic Figma color-block pastels
+const SAMPLE_STARTER_SHAPES: Shape[] = [
+  {
+    id: 'starter-platform',
+    name: 'Base Platform',
+    type: 'cuboid',
+    position: { x: -140, y: -140, z: 0 },
+    width: 280,
+    depth: 280,
+    height: 20,
+    color: '#f4ecd6', // Block Cream
+    opacity: 1,
+  },
+  {
+    id: 'starter-tower',
+    name: 'Tower Cuboid',
+    type: 'cuboid',
+    position: { x: -30, y: -120, z: 20 },
+    width: 70,
+    depth: 70,
+    height: 130,
+    color: '#c5b0f4', // Block Lilac
+    opacity: 1,
+  },
+  {
+    id: 'starter-cube',
+    name: 'Accent Cube',
+    type: 'cuboid',
+    position: { x: -30, y: 40, z: 20 },
+    width: 50,
+    depth: 50,
+    height: 50,
+    color: '#dceeb1', // Block Lime
+    opacity: 1,
+  },
+  {
+    id: 'starter-ramp',
+    name: 'Access Ramp',
+    type: 'prism',
+    position: { x: -120, y: -30, z: 20 },
+    width: 80,
+    depth: 60,
+    height: 50,
+    color: '#f3c9b6', // Block Coral
+    orientation: 'x',
+    opacity: 1,
+  },
+  {
+    id: 'starter-column',
+    name: 'Column Cylinder',
+    type: 'cylinder',
+    position: { x: 50, y: -40, z: 20 },
+    radius: 36,
+    height: 90,
+    color: '#c8e6cd', // Block Mint
+    opacity: 1,
+  },
+];
+
+interface IsometricCanvasProps {
+  initialScale?: number;
+  showGrid?: boolean;
+}
+
+export default function IsometricCanvas({
+  initialScale = 1.5,
+  showGrid: initialShowGrid = true,
+}: IsometricCanvasProps) {
+  // 1. Shapes and multi-selection state (hydrated lazily on client)
+  const [shapes, setShapes] = useState<Shape[]>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = loadCanvasState();
+      if (saved && Array.isArray(saved.shapes)) {
+        return saved.shapes;
+      }
+    }
+    return [];
+  });
+  const [selectedShapeIds, setSelectedShapeIds] = useState<string[]>([]);
+  const [isLayersOpen, setIsLayersOpen] = useState<boolean>(true);
+  const [marquee, setMarquee] = useState<MarqueeSelection | null>(null);
+
+  const isHydrated = React.useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false
+  );
+
+  // 2. Undo / Redo History State
+  const [history, setHistory] = useState<HistoryState<Shape[]>>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = loadCanvasState();
+      if (saved && Array.isArray(saved.shapes)) {
+        return initHistory<Shape[]>(saved.shapes);
+      }
+    }
+    return initHistory<Shape[]>([]);
+  });
+  const historyRef = useRef<HistoryState<Shape[]>>(history);
+
+  useEffect(() => {
+    historyRef.current = history;
+  }, [history]);
+
+  // 3. In-memory clipboard & Nudge debounce refs
+  const clipboardRef = useRef<Shape[]>([]);
+  const nudgeTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // 4. Tool & Active Color state (Default to Figma Block Lilac)
+  const [toolMode, setToolMode] = useState<ToolMode>('select');
+  const [activeColor, setActiveColor] = useState<string>('#c5b0f4');
+  const [showGrid, setShowGrid] = useState<boolean>(initialShowGrid);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+
+  // 5. Viewport (Pan & Zoom) state
+  const [pan, setPan] = useState<Point2D>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = loadCanvasState();
+      if (saved?.viewState?.pan) return saved.viewState.pan;
+    }
+    return { x: 0, y: 0 };
+  });
+  const [zoom, setZoom] = useState<number>(() => {
+    if (typeof window !== 'undefined') {
+      const saved = loadCanvasState();
+      if (saved?.viewState?.zoom) return saved.viewState.zoom;
+    }
+    return 1.0;
+  });
+  const [mouseWorldPos, setMouseWorldPos] = useState<Point3D | null>(null);
+
+  // 6. Drag & Interaction state
+  const [dragState, setDragState] = useState<DragState | null>(null);
+  const dragStateRef = useRef<DragState | null>(null);
+
+  const updateDragState = useCallback((state: DragState | null) => {
+    dragStateRef.current = state;
+    setDragState(state);
+  }, []);
+
+  // Refs
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const isDraggingRef = useRef<boolean>(false);
+
+  // Fixed coordinate virtual viewBox
+  const viewBoxWidth = 1400;
+  const viewBoxHeight = 950;
+  const origin = useMemo<Point2D>(() => ({
+    x: viewBoxWidth / 2,
+    y: viewBoxHeight / 2 + 50,
+  }), []);
+
+  // Base projection config
+  const projectionConfig = useMemo<IsometricProjectionConfig>(() => ({
+    angleInDegrees: DEFAULT_ANGLE_DEG,
+    scale: initialScale,
+    origin,
+  }), [initialScale, origin]);
+
+  // Selected shape objects
+  const selectedShapes = useMemo(() => {
+    return shapes.filter((s) => selectedShapeIds.includes(s.id));
+  }, [shapes, selectedShapeIds]);
+
+  const singleSelectedShape = useMemo(() => {
+    return selectedShapes.length === 1 ? selectedShapes[0] : null;
+  }, [selectedShapes]);
+
+  // -------------------------------------------------------------------------
+  // Mount effect for beforeunload save flush
+  // -------------------------------------------------------------------------
+  useEffect(() => {
+    const handleBeforeUnload = () => {
+      flushPendingSave();
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, []);
+
+  // Helper to commit a state change to history and debounced persistence
+  const commitShapeChange = useCallback(
+    (newShapes: Shape[]) => {
+      setShapes(newShapes);
+      setHistory((prev) => {
+        const nextHist = pushHistory(prev, newShapes);
+        historyRef.current = nextHist;
+        return nextHist;
+      });
+      saveCanvasStateDebounced(newShapes, { pan, zoom });
+    },
+    [pan, zoom]
+  );
+
+  // -------------------------------------------------------------------------
+  // Selection Handlers (Single & Multi-Select)
+  // -------------------------------------------------------------------------
+  const handleSelectShape = useCallback((id: string, isShift: boolean) => {
+    setSelectedShapeIds((prev) => {
+      if (isShift) {
+        return prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id];
+      }
+      return [id];
+    });
+  }, []);
+
+  // -------------------------------------------------------------------------
+  // Undo & Redo Handlers
+  // -------------------------------------------------------------------------
+  const canUndo = checkCanUndo(history);
+  const canRedo = checkCanRedo(history);
+
+  const handleUndo = useCallback(() => {
+    if (!checkCanUndo(historyRef.current)) return;
+    const nextHist = undoHistory(historyRef.current);
+    setHistory(nextHist);
+    historyRef.current = nextHist;
+    setShapes(nextHist.present);
+    setSelectedShapeIds([]);
+    saveCanvasStateDebounced(nextHist.present, { pan, zoom });
+  }, [pan, zoom]);
+
+  const handleRedo = useCallback(() => {
+    if (!checkCanRedo(historyRef.current)) return;
+    const nextHist = redoHistory(historyRef.current);
+    setHistory(nextHist);
+    historyRef.current = nextHist;
+    setShapes(nextHist.present);
+    setSelectedShapeIds([]);
+    saveCanvasStateDebounced(nextHist.present, { pan, zoom });
+  }, [pan, zoom]);
+
+  // -------------------------------------------------------------------------
+  // Layer Z-Order Actions
+  // -------------------------------------------------------------------------
+  const handleBringForward = useCallback(
+    (id: string) => {
+      const next = bringForward(shapes, id);
+      if (next !== shapes) commitShapeChange(next);
+    },
+    [shapes, commitShapeChange]
+  );
+
+  const handleSendBackward = useCallback(
+    (id: string) => {
+      const next = sendBackward(shapes, id);
+      if (next !== shapes) commitShapeChange(next);
+    },
+    [shapes, commitShapeChange]
+  );
+
+  const handleBringToFront = useCallback(
+    (id: string) => {
+      const next = bringToFront(shapes, id);
+      if (next !== shapes) commitShapeChange(next);
+    },
+    [shapes, commitShapeChange]
+  );
+
+  const handleSendToBack = useCallback(
+    (id: string) => {
+      const next = sendToBack(shapes, id);
+      if (next !== shapes) commitShapeChange(next);
+    },
+    [shapes, commitShapeChange]
+  );
+
+  const handleMoveLayer = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      const next = moveLayer(shapes, fromIndex, toIndex);
+      if (next !== shapes) commitShapeChange(next);
+    },
+    [shapes, commitShapeChange]
+  );
+
+  const handleToggleVisibility = useCallback(
+    (id: string) => {
+      const next = toggleShapeVisibility(shapes, id);
+      commitShapeChange(next);
+    },
+    [shapes, commitShapeChange]
+  );
+
+  // -------------------------------------------------------------------------
+  // Duplicate, Copy, Paste & Nudge Handlers
+  // -------------------------------------------------------------------------
+  const handleDuplicate = useCallback(() => {
+    if (selectedShapeIds.length === 0) return;
+    const { updatedShapes, newSelectedIds } = duplicateShapes(shapes, selectedShapeIds);
+    commitShapeChange(updatedShapes);
+    setSelectedShapeIds(newSelectedIds);
+  }, [shapes, selectedShapeIds, commitShapeChange]);
+
+  const handleCopy = useCallback(() => {
+    if (selectedShapeIds.length === 0) return;
+    clipboardRef.current = copyShapes(shapes, selectedShapeIds);
+  }, [shapes, selectedShapeIds]);
+
+  const handlePaste = useCallback(() => {
+    if (clipboardRef.current.length === 0) return;
+    const { updatedShapes, newSelectedIds } = pasteShapes(shapes, clipboardRef.current);
+    commitShapeChange(updatedShapes);
+    setSelectedShapeIds(newSelectedIds);
+  }, [shapes, commitShapeChange]);
+
+  const handleNudge = useCallback(
+    (dx: number, dy: number) => {
+      if (selectedShapeIds.length === 0) return;
+      const next = nudgeShapes(shapes, selectedShapeIds, { dx, dy });
+      setShapes(next);
+
+      // Debounce history snapshot for rapid keypresses
+      if (nudgeTimerRef.current) clearTimeout(nudgeTimerRef.current);
+      nudgeTimerRef.current = setTimeout(() => {
+        setHistory((h) => {
+          const nextH = pushHistory(h, next);
+          historyRef.current = nextH;
+          return nextH;
+        });
+        saveCanvasStateDebounced(next, { pan, zoom });
+      }, 250);
+    },
+    [shapes, selectedShapeIds, pan, zoom]
+  );
+
+  // -------------------------------------------------------------------------
+  // Clear Canvas & Load Sample Scene
+  // -------------------------------------------------------------------------
+  const handleClearCanvas = useCallback(() => {
+    if (shapes.length === 0) return;
+    commitShapeChange([]);
+    setSelectedShapeIds([]);
+    clearCanvasState();
+  }, [shapes.length, commitShapeChange]);
+
+  const handleAddSampleStarter = useCallback(() => {
+    commitShapeChange(SAMPLE_STARTER_SHAPES);
+  }, [commitShapeChange]);
+
+  // -------------------------------------------------------------------------
+  // Project shapes in explicit array stacking order
+  // -------------------------------------------------------------------------
+  const projectedShapes = useMemo<ProjectedShape[]>(() => {
+    return projectAllShapes(shapes, projectionConfig, false);
+  }, [shapes, projectionConfig]);
+
+  // -------------------------------------------------------------------------
+  // Ghost preview for Click-to-Place mode (Cuboid, Cylinder, Prism)
+  // -------------------------------------------------------------------------
+  const ghostProjectedShape = useMemo<ProjectedShape | null>(() => {
+    if (!toolMode.startsWith('place-') || !mouseWorldPos) return null;
+
+    const ghostOrigin = {
+      x: Math.round((mouseWorldPos.x - 30) / 10) * 10,
+      y: Math.round((mouseWorldPos.y - 30) / 10) * 10,
+      z: 0,
+    };
+
+    let ghostShape: Shape;
+    if (toolMode === 'place-cylinder') {
+      ghostShape = {
+        id: 'ghost-preview',
+        name: 'New Cylinder',
+        type: 'cylinder',
+        position: { x: Math.round(mouseWorldPos.x / 10) * 10, y: Math.round(mouseWorldPos.y / 10) * 10, z: 0 },
+        radius: 35,
+        height: 70,
+        color: activeColor,
+        opacity: 1,
+      };
+    } else if (toolMode === 'place-prism') {
+      ghostShape = {
+        id: 'ghost-preview',
+        name: 'New Prism',
+        type: 'prism',
+        position: ghostOrigin,
+        width: 70,
+        depth: 50,
+        height: 50,
+        color: activeColor,
+        orientation: 'x',
+        opacity: 1,
+      };
+    } else {
+      ghostShape = {
+        id: 'ghost-preview',
+        name: 'New Cuboid',
+        type: 'cuboid',
+        position: ghostOrigin,
+        width: 60,
+        depth: 60,
+        height: 60,
+        color: activeColor,
+        opacity: 1,
+      };
+    }
+
+    return projectShape(ghostShape, projectionConfig);
+  }, [toolMode, mouseWorldPos, activeColor, projectionConfig]);
+
+  // -------------------------------------------------------------------------
+  // Background Isometric Grid Lines
+  // -------------------------------------------------------------------------
+  const gridLines = useMemo(() => {
+    if (!showGrid) return [];
+
+    const lines: Array<{ id: string; d: string }> = [];
+    const gridSize = 40;
+    const gridRange = 360;
+
+    for (let y = -gridRange; y <= gridRange; y += gridSize) {
+      const p1 = projectPoint3D({ x: -gridRange, y, z: 0 }, projectionConfig);
+      const p2 = projectPoint3D({ x: gridRange, y, z: 0 }, projectionConfig);
+      lines.push({
+        id: `grid-x-${y}`,
+        d: `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} L ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`,
+      });
+    }
+
+    for (let x = -gridRange; x <= gridRange; x += gridSize) {
+      const p1 = projectPoint3D({ x, y: -gridRange, z: 0 }, projectionConfig);
+      const p2 = projectPoint3D({ x, y: gridRange, z: 0 }, projectionConfig);
+      lines.push({
+        id: `grid-y-${x}`,
+        d: `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} L ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`,
+      });
+    }
+
+    return lines;
+  }, [showGrid, projectionConfig]);
+
+  // -------------------------------------------------------------------------
+  // Helper: Convert client coordinates to World coordinates
+  // -------------------------------------------------------------------------
+  const getClientWorldPoint = useCallback(
+    (clientX: number, clientY: number, zPlane: number = 0): Point3D | null => {
+      if (!svgRef.current) return null;
+      const svgPoint = clientToSvgPoint(clientX, clientY, svgRef.current);
+      const canvasPoint: Point2D = {
+        x: (svgPoint.x - origin.x - pan.x) / zoom + origin.x,
+        y: (svgPoint.y - origin.y - pan.y) / zoom + origin.y,
+      };
+      return screenToWorldPoint(canvasPoint, zPlane, projectionConfig);
+    },
+    [origin, pan, zoom, projectionConfig]
+  );
+
+  // -------------------------------------------------------------------------
+  // Interaction Handlers
+  // -------------------------------------------------------------------------
+
+  // 1. Delete selected shape(s)
+  const handleDeleteShape = useCallback(
+    (idToDelete: string) => {
+      const nextShapes = shapes.filter((s) => s.id !== idToDelete);
+      commitShapeChange(nextShapes);
+      setSelectedShapeIds((prev) => prev.filter((id) => id !== idToDelete));
+    },
+    [shapes, commitShapeChange]
+  );
+
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedShapeIds.length > 0) {
+      const selectedSet = new Set(selectedShapeIds);
+      const nextShapes = shapes.filter((s) => !selectedSet.has(s.id));
+      commitShapeChange(nextShapes);
+      setSelectedShapeIds([]);
+    }
+  }, [selectedShapeIds, shapes, commitShapeChange]);
+
+  // 2. Change color of selected shapes or active color
+  const handleChangeColor = useCallback(
+    (color: string) => {
+      setActiveColor(color);
+      if (selectedShapeIds.length > 0) {
+        const selectedSet = new Set(selectedShapeIds);
+        const nextShapes = shapes.map((s) =>
+          selectedSet.has(s.id) ? { ...s, color } : s
+        );
+        commitShapeChange(nextShapes);
+      }
+    },
+    [selectedShapeIds, shapes, commitShapeChange]
+  );
+
+  // 3. Change opacity of selected shapes
+  const handleChangeOpacity = useCallback(
+    (opacity: number, isFinal: boolean) => {
+      if (selectedShapeIds.length === 0) return;
+      const selectedSet = new Set(selectedShapeIds);
+      const nextShapes = shapes.map((s) =>
+        selectedSet.has(s.id) ? { ...s, opacity } : s
+      );
+
+      if (isFinal) {
+        commitShapeChange(nextShapes);
+      } else {
+        setShapes(nextShapes);
+      }
+    },
+    [selectedShapeIds, shapes, commitShapeChange]
+  );
+
+  // 4. Reset view & Zoom controls
+  const handleResetView = useCallback(() => {
+    setPan({ x: 0, y: 0 });
+    setZoom(1.0);
+  }, []);
+
+  const handleZoomIn = useCallback(() => {
+    setZoom((z) => Math.min(3.5, Math.round((z + 0.15) * 100) / 100));
+  }, []);
+
+  const handleZoomOut = useCallback(() => {
+    setZoom((z) => Math.max(0.4, Math.round((z - 0.15) * 100) / 100));
+  }, []);
+
+  // 5. Export Handlers (SVG & PNG)
+  const handleExportSvg = useCallback(() => {
+    downloadSvg(shapes, 'isometric-illustration.svg', {
+      padding: 40,
+      scale: initialScale,
+      backgroundColor: '#ffffff',
+      includeShadow: false,
+    });
+  }, [shapes, initialScale]);
+
+  const handleExportPng = useCallback(async () => {
+    setIsExporting(true);
+    try {
+      await downloadPng(
+        shapes,
+        'isometric-illustration.png',
+        {
+          padding: 40,
+          scale: initialScale,
+          backgroundColor: '#ffffff',
+          includeShadow: false,
+        },
+        2
+      );
+    } catch (err) {
+      console.error('Failed to export PNG:', err);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [shapes, initialScale]);
+
+  // 6. Pointer down on a shape (Select / Start Group Move Drag)
+  const handleShapePointerDown = (e: React.PointerEvent, shapeId: string) => {
+    if (toolMode.startsWith('place-')) return;
+
+    const shape = shapes.find((s) => s.id === shapeId);
+    if (!shape || shape.visible === false || shape.locked) return;
+
+    e.stopPropagation();
+
+    const isShift = e.shiftKey || e.metaKey || e.ctrlKey;
+    let targetIds = selectedShapeIds;
+
+    if (isShift) {
+      targetIds = selectedShapeIds.includes(shapeId)
+        ? selectedShapeIds.filter((id) => id !== shapeId)
+        : [...selectedShapeIds, shapeId];
+      setSelectedShapeIds(targetIds);
+    } else if (!selectedShapeIds.includes(shapeId)) {
+      targetIds = [shapeId];
+      setSelectedShapeIds(targetIds);
+    }
+
+    // Build initial shapes map for group drag
+    const initialMap: Record<string, Shape> = {};
+    targetIds.forEach((id) => {
+      const s = shapes.find((item) => item.id === id);
+      if (s) initialMap[id] = { ...s };
+    });
+
+    isDraggingRef.current = false;
+    updateDragState({
+      type: 'move-shape',
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      shapeId,
+      initialShape: { ...shape },
+      initialShapesMap: initialMap,
+    });
+  };
+
+  // 7. Pointer down on a resize handle (Single selected shape only)
+  const handleStartHandleDrag = (e: React.PointerEvent, handleType: HandleType) => {
+    e.stopPropagation();
+    if (!singleSelectedShape) return;
+
+    isDraggingRef.current = true;
+    updateDragState({
+      type: 'resize-handle',
+      handleType,
+      startClientX: e.clientX,
+      startClientY: e.clientY,
+      shapeId: singleSelectedShape.id,
+      initialShape: { ...singleSelectedShape },
+    });
+  };
+
+  // 8. Pointer down on background canvas (Marquee Drag / Deselect / Pan)
+  const handleCanvasPointerDown = (e: React.PointerEvent) => {
+    if (toolMode.startsWith('place-')) return;
+
+    if (svgRef.current) {
+      const svgPoint = clientToSvgPoint(e.clientX, e.clientY, svgRef.current);
+      // Canvas coordinate in virtual viewBox
+      const canvasX = (svgPoint.x - origin.x - pan.x) / zoom + origin.x;
+      const canvasY = (svgPoint.y - origin.y - pan.y) / zoom + origin.y;
+
+      if (!e.shiftKey) {
+        setSelectedShapeIds([]);
+      }
+
+      isDraggingRef.current = false;
+      setMarquee({
+        startX: canvasX,
+        startY: canvasY,
+        currentX: canvasX,
+        currentY: canvasY,
+      });
+
+      updateDragState({
+        type: 'marquee-select',
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        initialPan: { ...pan },
+      });
+    }
+  };
+
+  // 9. Global pointer move & pointer up listeners
+  useEffect(() => {
+    const handlePointerMove = (e: PointerEvent) => {
+      const worldPos = getClientWorldPoint(e.clientX, e.clientY, 0);
+      if (worldPos) {
+        setMouseWorldPos(worldPos);
+      }
+
+      const activeDrag = dragStateRef.current;
+      if (!activeDrag) return;
+
+      const deltaScreenX = (e.clientX - activeDrag.startClientX) / zoom;
+      const deltaScreenY = (e.clientY - activeDrag.startClientY) / zoom;
+
+      if (Math.abs(deltaScreenX) > 2 || Math.abs(deltaScreenY) > 2) {
+        isDraggingRef.current = true;
+      }
+
+      // Action A: Marquee Select Drag
+      if (activeDrag.type === 'marquee-select' && svgRef.current) {
+        const svgPoint = clientToSvgPoint(e.clientX, e.clientY, svgRef.current);
+        const canvasX = (svgPoint.x - origin.x - pan.x) / zoom + origin.x;
+        const canvasY = (svgPoint.y - origin.y - pan.y) / zoom + origin.y;
+
+        setMarquee((prev) =>
+          prev ? { ...prev, currentX: canvasX, currentY: canvasY } : null
+        );
+      }
+
+      // Action B: Group Move Shapes
+      else if (activeDrag.type === 'move-shape' && activeDrag.initialShapesMap) {
+        const worldDelta = screenDeltaToWorldDelta(
+          { x: deltaScreenX, y: deltaScreenY },
+          projectionConfig
+        );
+        const map = activeDrag.initialShapesMap;
+
+        setShapes((prev) =>
+          prev.map((s) => {
+            const initial = map[s.id];
+            if (!initial) return s;
+            return {
+              ...s,
+              position: {
+                x: Math.round(initial.position.x + worldDelta.dx),
+                y: Math.round(initial.position.y + worldDelta.dy),
+                z: initial.position.z,
+              },
+            };
+          })
+        );
+      }
+
+      // Action C: Resize Handle (Single shape)
+      else if (activeDrag.type === 'resize-handle' && activeDrag.initialShape && activeDrag.handleType) {
+        const initial = activeDrag.initialShape;
+
+        // 1. Footprint Resize Handle (size-xy for Cuboid & Prism)
+        if (activeDrag.handleType === 'size-xy' && (initial.type === 'cuboid' || initial.type === 'prism')) {
+          const worldDelta = screenDeltaToWorldDelta(
+            { x: deltaScreenX, y: deltaScreenY },
+            projectionConfig
+          );
+
+          setShapes((prev) =>
+            prev.map((s) =>
+              s.id === initial.id
+                ? {
+                    ...s,
+                    width: Math.max(20, Math.round(initial.width + worldDelta.dx)),
+                    depth: Math.max(20, Math.round(initial.depth + worldDelta.dy)),
+                  }
+                : s
+            )
+          );
+        }
+
+        // 2. Radius Handle (radius-r for Cylinder)
+        else if (activeDrag.handleType === 'radius-r' && initial.type === 'cylinder') {
+          const worldDelta = screenDeltaToWorldDelta(
+            { x: deltaScreenX, y: deltaScreenY },
+            projectionConfig
+          );
+          const rDelta = (worldDelta.dx + worldDelta.dy) / 2;
+
+          setShapes((prev) =>
+            prev.map((s) =>
+              s.id === initial.id
+                ? {
+                    ...s,
+                    radius: Math.max(15, Math.round(initial.radius + rDelta)),
+                  }
+                : s
+            )
+          );
+        }
+
+        // 3. Height Handle (height-z for all shape types)
+        else if (activeDrag.handleType === 'height-z') {
+          const heightDelta = screenDeltaToHeightDelta(
+            { x: deltaScreenX, y: deltaScreenY },
+            projectionConfig
+          );
+
+          setShapes((prev) =>
+            prev.map((s) =>
+              s.id === initial.id
+                ? {
+                    ...s,
+                    height: Math.max(10, Math.round(initial.height + heightDelta)),
+                  }
+                : s
+            )
+          );
+        }
+      }
+
+      // Action D: Pan Canvas
+      else if (activeDrag.type === 'pan-canvas' && activeDrag.initialPan) {
+        setPan({
+          x: activeDrag.initialPan.x + (e.clientX - activeDrag.startClientX),
+          y: activeDrag.initialPan.y + (e.clientY - activeDrag.startClientY),
+        });
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      const activeDrag = dragStateRef.current;
+
+      // 1. Marquee selection completion
+      if (activeDrag && activeDrag.type === 'marquee-select') {
+        if (marquee && isDraggingRef.current) {
+          const mRect = {
+            x1: marquee.startX,
+            y1: marquee.startY,
+            x2: marquee.currentX,
+            y2: marquee.currentY,
+          };
+
+          const intersectingIds: string[] = [];
+          projectedShapes.forEach((pShape) => {
+            if (pShape.shapeData?.visible === false || pShape.shapeData?.locked) return;
+            if (isMarqueeIntersectingAABB(mRect, pShape.bounds)) {
+              intersectingIds.push(pShape.id);
+            }
+          });
+
+          setSelectedShapeIds((prev) => {
+            if (e.shiftKey) {
+              const combined = new Set([...prev, ...intersectingIds]);
+              return Array.from(combined);
+            }
+            return intersectingIds;
+          });
+        }
+        setMarquee(null);
+      }
+
+      // 2. Click to place action completion
+      else if (toolMode.startsWith('place-')) {
+        const worldPos = getClientWorldPoint(e.clientX, e.clientY, 0);
+        if (worldPos) {
+          const shapeCount = shapes.length + 1;
+          let newShape: Shape;
+
+          if (toolMode === 'place-cylinder') {
+            newShape = {
+              id: `cylinder-${Date.now()}`,
+              name: `Cylinder ${shapeCount}`,
+              type: 'cylinder',
+              position: {
+                x: Math.round(worldPos.x / 10) * 10,
+                y: Math.round(worldPos.y / 10) * 10,
+                z: 0,
+              },
+              radius: 35,
+              height: 70,
+              color: activeColor,
+              opacity: 1,
+            };
+          } else if (toolMode === 'place-prism') {
+            newShape = {
+              id: `prism-${Date.now()}`,
+              name: `Prism ${shapeCount}`,
+              type: 'prism',
+              position: {
+                x: Math.round((worldPos.x - 30) / 10) * 10,
+                y: Math.round((worldPos.y - 30) / 10) * 10,
+                z: 0,
+              },
+              width: 70,
+              depth: 50,
+              height: 50,
+              color: activeColor,
+              orientation: 'x',
+              opacity: 1,
+            };
+          } else {
+            newShape = {
+              id: `cuboid-${Date.now()}`,
+              name: `Cuboid ${shapeCount}`,
+              type: 'cuboid',
+              position: {
+                x: Math.round((worldPos.x - 30) / 10) * 10,
+                y: Math.round((worldPos.y - 30) / 10) * 10,
+                z: 0,
+              },
+              width: 60,
+              depth: 60,
+              height: 60,
+              color: activeColor,
+              opacity: 1,
+            };
+          }
+
+          setShapes((prev) => {
+            const nextShapes = [...prev, newShape];
+            setHistory((h) => {
+              const nextH = pushHistory(h, nextShapes);
+              historyRef.current = nextH;
+              return nextH;
+            });
+            saveCanvasStateDebounced(nextShapes, { pan, zoom });
+            return nextShapes;
+          });
+
+          setSelectedShapeIds([newShape.id]);
+          setToolMode('select');
+        }
+      }
+
+      // 3. Drag Move or Resize completion -> commit snapshot to history
+      else if (activeDrag && (activeDrag.type === 'move-shape' || activeDrag.type === 'resize-handle') && isDraggingRef.current) {
+        setShapes((currentShapes) => {
+          setHistory((h) => {
+            const nextH = pushHistory(h, currentShapes);
+            historyRef.current = nextH;
+            return nextH;
+          });
+          saveCanvasStateDebounced(currentShapes, { pan, zoom });
+          return currentShapes;
+        });
+      }
+
+      // 4. Pan completion -> save viewport state
+      else if (activeDrag && activeDrag.type === 'pan-canvas') {
+        saveCanvasStateDebounced(shapes, { pan, zoom });
+      }
+
+      updateDragState(null);
+      isDraggingRef.current = false;
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, [
+    toolMode,
+    zoom,
+    shapes,
+    activeColor,
+    projectionConfig,
+    getClientWorldPoint,
+    updateDragState,
+    pan,
+    marquee,
+    projectedShapes,
+    origin,
+  ]);
+
+  // 10. Mouse Wheel Zoom centered on cursor
+  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
+    e.preventDefault();
+    const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
+    const newZoom = Math.min(3.5, Math.max(0.4, Math.round(zoom * zoomFactor * 100) / 100));
+
+    if (newZoom !== zoom && svgRef.current) {
+      const svgPoint = clientToSvgPoint(e.clientX, e.clientY, svgRef.current);
+      const newPanX = svgPoint.x - (svgPoint.x - pan.x - origin.x) * (newZoom / zoom) - origin.x;
+      const newPanY = svgPoint.y - (svgPoint.y - pan.y - origin.y) * (newZoom / zoom) - origin.y;
+
+      setZoom(newZoom);
+      setPan({ x: newPanX, y: newPanY });
+      saveCanvasStateDebounced(shapes, { pan: { x: newPanX, y: newPanY }, zoom: newZoom });
+    }
+  };
+
+  // 11. Keyboard shortcuts (Undo, Redo, Duplicate, Copy, Paste, Nudge, Z-Order, Tools, Delete)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      // Ignore if user is typing in a text input
+      const target = e.target as HTMLElement;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable) {
+        return;
+      }
+
+      const isMeta = e.metaKey || e.ctrlKey;
+
+      // Undo / Redo
+      if (isMeta && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+      } else if (isMeta && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+
+      // Duplicate (Cmd/Ctrl + D)
+      else if (isMeta && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        handleDuplicate();
+      }
+
+      // Copy (Cmd/Ctrl + C)
+      else if (isMeta && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        handleCopy();
+      }
+
+      // Paste (Cmd/Ctrl + V)
+      else if (isMeta && e.key.toLowerCase() === 'v') {
+        e.preventDefault();
+        handlePaste();
+      }
+
+      // Arrow-Key Precision Nudge
+      else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+        if (selectedShapeIds.length > 0) {
+          e.preventDefault();
+          const step = e.shiftKey ? 10 : 1;
+          if (e.key === 'ArrowUp') handleNudge(0, -step);
+          else if (e.key === 'ArrowDown') handleNudge(0, step);
+          else if (e.key === 'ArrowLeft') handleNudge(-step, 0);
+          else if (e.key === 'ArrowRight') handleNudge(step, 0);
+        }
+      }
+
+      // Z-Order Shortcuts: [ and ]
+      else if (selectedShapeIds.length > 0 && e.key === ']') {
+        e.preventDefault();
+        selectedShapeIds.forEach((id) => {
+          if (isMeta) handleBringToFront(id);
+          else handleBringForward(id);
+        });
+      } else if (selectedShapeIds.length > 0 && e.key === '[') {
+        e.preventDefault();
+        selectedShapeIds.forEach((id) => {
+          if (isMeta) handleSendToBack(id);
+          else handleSendBackward(id);
+        });
+      }
+
+      // Toggle Layers panel
+      else if (e.key === 'l' || e.key === 'L') {
+        setIsLayersOpen((prev) => !prev);
+      }
+
+      // Selection Deletion
+      else if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedShapeIds.length > 0) {
+          e.preventDefault();
+          handleDeleteSelected();
+        }
+      } else if (e.key === 'Escape') {
+        setSelectedShapeIds([]);
+        setToolMode('select');
+      } else if (e.key === 'v' || e.key === 'V') {
+        setToolMode('select');
+      } else if (e.key === 'c' || e.key === 'C') {
+        setToolMode('place-cuboid');
+      } else if (e.key === 'y' || e.key === 'Y') {
+        setToolMode('place-cylinder');
+      } else if (e.key === 'p' || e.key === 'P') {
+        setToolMode('place-prism');
+      } else if (e.key === '0') {
+        handleResetView();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    selectedShapeIds,
+    handleDeleteSelected,
+    handleResetView,
+    handleUndo,
+    handleRedo,
+    handleDuplicate,
+    handleCopy,
+    handlePaste,
+    handleNudge,
+    handleBringForward,
+    handleSendBackward,
+    handleBringToFront,
+    handleSendToBack,
+  ]);
+
+  return (
+    <div className="relative w-full h-full min-h-screen bg-[#ffffff] flex flex-col font-sans select-none overflow-hidden">
+      {/* Floating Toolbar */}
+      <CanvasToolbar
+        toolMode={toolMode}
+        onSetToolMode={setToolMode}
+        selectedShapes={selectedShapes}
+        onDeleteSelected={handleDeleteSelected}
+        onResetView={handleResetView}
+        onZoomIn={handleZoomIn}
+        onZoomOut={handleZoomOut}
+        zoomLevel={zoom}
+        activeColor={activeColor}
+        onChangeColor={handleChangeColor}
+        showGrid={showGrid}
+        onToggleGrid={() => setShowGrid(!showGrid)}
+        onExportSvg={handleExportSvg}
+        onExportPng={handleExportPng}
+        isExporting={isExporting}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onClearCanvas={handleClearCanvas}
+        hasShapes={shapes.length > 0}
+        isLayersOpen={isLayersOpen}
+        onToggleLayers={() => setIsLayersOpen(!isLayersOpen)}
+      />
+
+      {/* Layers Panel */}
+      <LayersPanel
+        shapes={shapes}
+        selectedShapeIds={selectedShapeIds}
+        onSelectShape={handleSelectShape}
+        onMoveLayer={handleMoveLayer}
+        onBringForward={handleBringForward}
+        onSendBackward={handleSendBackward}
+        onBringToFront={handleBringToFront}
+        onSendToBack={handleSendToBack}
+        onToggleVisibility={handleToggleVisibility}
+        onDeleteShape={handleDeleteShape}
+        isOpen={isLayersOpen}
+        onToggleOpen={() => setIsLayersOpen(!isLayersOpen)}
+      />
+
+      {/* Styling Panel (Active when shapes are selected) */}
+      {selectedShapes.length > 0 && (
+        <StylingPanel
+          selectedShapes={selectedShapes}
+          onChangeColor={handleChangeColor}
+          onChangeOpacity={handleChangeOpacity}
+        />
+      )}
+
+      {/* Empty Canvas Hint when no shapes exist */}
+      {isHydrated && shapes.length === 0 && !toolMode.startsWith('place-') && (
+        <EmptyCanvasHint
+          onSetToolMode={setToolMode}
+          onAddSampleStarter={handleAddSampleStarter}
+        />
+      )}
+
+      {/* SVG Canvas */}
+      <main className="flex-1 w-full h-full flex items-center justify-center bg-[#ffffff]">
+        <svg
+          ref={svgRef}
+          className={`w-full h-full max-w-full max-h-full ${
+            toolMode.startsWith('place-')
+              ? 'cursor-crosshair'
+              : dragState?.type === 'pan-canvas'
+              ? 'cursor-grabbing'
+              : 'cursor-default'
+          }`}
+          viewBox={`0 0 ${viewBoxWidth} ${viewBoxHeight}`}
+          preserveAspectRatio="xMidYMid meet"
+          xmlns="http://www.w3.org/2000/svg"
+          onPointerDown={handleCanvasPointerDown}
+          onWheel={handleWheel}
+        >
+          {/* Background capture surface */}
+          <rect width={viewBoxWidth} height={viewBoxHeight} fill="#ffffff" />
+
+          {/* Viewport Transform Group (Pan & Zoom) */}
+          <g
+            transform={`translate(${origin.x + pan.x}, ${origin.y + pan.y}) scale(${zoom}) translate(${-origin.x}, ${-origin.y})`}
+          >
+            {/* Ground Isometric Grid */}
+            {showGrid && (
+              <g className="isometric-grid" opacity="0.6">
+                {gridLines.map((line) => (
+                  <path
+                    key={line.id}
+                    d={line.d}
+                    fill="none"
+                    stroke="#e6e6e6"
+                    strokeWidth="1"
+                    strokeDasharray="2 2"
+                  />
+                ))}
+              </g>
+            )}
+
+            {/* Render Projected Shapes in Explicit Stacking Order */}
+            <g className="isometric-shapes">
+              {projectedShapes.map((shape) => {
+                const isSelected = selectedShapeIds.includes(shape.id);
+                const shapeOpacity = shape.shapeData?.opacity ?? 1;
+
+                return (
+                  <g
+                    key={shape.id}
+                    id={shape.id}
+                    opacity={shapeOpacity}
+                    className="transition-opacity duration-150"
+                    onPointerDown={(e) => handleShapePointerDown(e, shape.id)}
+                    style={{ cursor: toolMode.startsWith('place-') ? 'crosshair' : 'move' }}
+                  >
+                    {/* Render Polygon Faces */}
+                    {shape.faces.map((face) => (
+                      <polygon
+                        key={face.id}
+                        points={face.pointsString}
+                        fill={face.fillColor}
+                        stroke={
+                          isSelected
+                            ? '#000000'
+                            : 'rgba(0, 0, 0, 0.18)'
+                        }
+                        strokeWidth={isSelected ? '2' : '1'}
+                        strokeLinejoin="round"
+                        strokeLinecap="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ))}
+
+                    {/* Selection bounding highlight overlay */}
+                    {isSelected && (
+                      <g className="selection-highlight pointer-events-none" opacity="0.8">
+                        {shape.faces.map((face) => (
+                          <polygon
+                            key={`highlight-${face.id}`}
+                            points={face.pointsString}
+                            fill="none"
+                            stroke="#000000"
+                            strokeWidth="2.5"
+                            strokeLinejoin="round"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        ))}
+                      </g>
+                    )}
+                  </g>
+                );
+              })}
+
+              {/* Ghost Preview when in Place Mode */}
+              {ghostProjectedShape && (
+                <g className="ghost-shape opacity-60 pointer-events-none">
+                  {ghostProjectedShape.faces.map((face) => (
+                    <polygon
+                      key={face.id}
+                      points={face.pointsString}
+                      fill={face.fillColor}
+                      stroke="#000000"
+                      strokeWidth="1.5"
+                      strokeDasharray="4 3"
+                      strokeLinejoin="round"
+                    />
+                  ))}
+                </g>
+              )}
+            </g>
+
+            {/* Marquee Selection Rectangle */}
+            {marquee && (
+              <rect
+                x={Math.min(marquee.startX, marquee.currentX)}
+                y={Math.min(marquee.startY, marquee.currentY)}
+                width={Math.abs(marquee.currentX - marquee.startX)}
+                height={Math.abs(marquee.currentY - marquee.startY)}
+                fill="rgba(0, 0, 0, 0.05)"
+                stroke="#000000"
+                strokeWidth="1.2"
+                strokeDasharray="3 3"
+                className="pointer-events-none"
+              />
+            )}
+
+            {/* Draggable Resize & Height Handles for Single Selected Shape */}
+            {singleSelectedShape && singleSelectedShape.visible !== false && !singleSelectedShape.locked && (
+              <ShapeHandles
+                shape={singleSelectedShape}
+                config={projectionConfig}
+                onStartHandleDrag={handleStartHandleDrag}
+              />
+            )}
+          </g>
+        </svg>
+      </main>
+
+      {/* Floating Footer Status / Shortcuts Readout */}
+      <footer className="absolute bottom-4 left-4 right-4 z-20 flex flex-wrap items-center justify-between gap-4 p-2.5 bg-[#ffffff] rounded-full border border-[#e6e6e6] text-xs text-[#000000] shadow-xs">
+        <div className="flex items-center gap-3 text-[11px] font-mono tracking-[0.54px] uppercase">
+          <span className="font-semibold text-[#000000]">Shortcuts:</span>
+          <span>Shift+Click Multi</span>
+          <span>•</span>
+          <span>⌘D Duplicate</span>
+          <span>•</span>
+          <span>Arrows Nudge</span>
+          <span>•</span>
+          <span>[ / ] Layer</span>
+          <span>•</span>
+          <span>⌘Z Undo</span>
+        </div>
+
+        {/* Live Coordinate readout */}
+        <div className="flex items-center gap-3 text-[#000000]/70 font-mono text-[11px] tracking-[0.54px] uppercase">
+          {mouseWorldPos && (
+            <span>
+              X:{Math.round(mouseWorldPos.x)} Y:{Math.round(mouseWorldPos.y)}
+            </span>
+          )}
+          <span>Selected: {selectedShapeIds.length}</span>
+          <span className="text-[#000000] font-semibold">✓ Studio Engine</span>
+        </div>
+      </footer>
+    </div>
+  );
+}
