@@ -70,7 +70,7 @@ export default function EmptyCanvasHint({
         </div>
 
         {/* Keyboard hints */}
-        <div className="mt-6 pt-4 border-t border-[#f1f1f1] w-full flex items-center justify-center gap-4 text-[10px] font-mono uppercase tracking-[0.54px] text-[#000000]/50">
+        <div className="mt-6 pt-4 border-t border-[#f1f1f1] w-full flex items-center justify-center gap-4 text-[10px] font-mono uppercase tracking-[0.54px] text-[#595959]">
           <span>[ / ] = Layers</span>
           <span>•</span>
           <span>C/Y/P = Shapes</span>

@@ -11,6 +11,7 @@ import {
   ProjectedShape,
   IsometricProjectionConfig,
   MarqueeSelection,
+  ShadowStyle,
 } from '@/lib/isometric/types';
 import {
   DEFAULT_ANGLE_DEG,
@@ -59,6 +60,7 @@ import {
   isMarqueeIntersectingAABB,
 } from '@/lib/isometric/clipboard';
 import CanvasToolbar from './CanvasToolbar';
+import TopBar from './TopBar';
 import ShapeHandles from './ShapeHandles';
 import EmptyCanvasHint from './EmptyCanvasHint';
 import LayersPanel from './LayersPanel';
@@ -123,6 +125,17 @@ const SAMPLE_STARTER_SHAPES: Shape[] = [
   },
 ];
 
+const DEFAULT_SHADOW_STYLE: ShadowStyle = {
+  color: '#000000',
+  opacity: 0.25,
+  blur: 8,
+  offsetX: 0,
+  offsetY: 4,
+};
+
+const DEFAULT_STROKE_COLOR = 'rgba(0, 0, 0, 0.18)';
+const DEFAULT_STROKE_WIDTH = 1;
+
 interface IsometricCanvasProps {
   initialScale?: number;
   showGrid?: boolean;
@@ -145,6 +158,11 @@ export default function IsometricCanvas({
   const [selectedShapeIds, setSelectedShapeIds] = useState<string[]>([]);
   const [isLayersOpen, setIsLayersOpen] = useState<boolean>(true);
   const [marquee, setMarquee] = useState<MarqueeSelection | null>(null);
+  // Mirrors `marquee` synchronously so the pointerup handler always reads the
+  // latest rectangle even if it fires before the next state-driven re-render
+  // (the effect below re-subscribes on every marquee update during a drag,
+  // which otherwise risks pointerup running against a stale closure).
+  const marqueeRef = useRef<MarqueeSelection | null>(null);
 
   const isHydrated = React.useSyncExternalStore(
     () => () => {},
@@ -227,6 +245,11 @@ export default function IsometricCanvas({
   const selectedShapes = useMemo(() => {
     return shapes.filter((s) => selectedShapeIds.includes(s.id));
   }, [shapes, selectedShapeIds]);
+
+  // Shapes that need an SVG shadow filter definition
+  const shapesWithShadow = useMemo(() => {
+    return shapes.filter((s) => s.dropShadow || s.innerShadow);
+  }, [shapes]);
 
   const singleSelectedShape = useMemo(() => {
     return selectedShapes.length === 1 ? selectedShapes[0] : null;
@@ -344,6 +367,52 @@ export default function IsometricCanvas({
       commitShapeChange(next);
     },
     [shapes, commitShapeChange]
+  );
+
+  // -------------------------------------------------------------------------
+  // Properties Panel: generic field update (name, transform, size)
+  // -------------------------------------------------------------------------
+  const handleUpdateShape = useCallback(
+    (id: string, updates: Partial<Shape>) => {
+      const next = shapes.map((s) => (s.id === id ? ({ ...s, ...updates } as Shape) : s));
+      commitShapeChange(next);
+    },
+    [shapes, commitShapeChange]
+  );
+
+  // -------------------------------------------------------------------------
+  // Shadow controls (Drop Shadow / Inner Shadow) — applies to all selected shapes
+  // -------------------------------------------------------------------------
+  const handleToggleShadow = useCallback(
+    (kind: 'dropShadow' | 'innerShadow', enabled: boolean) => {
+      if (selectedShapeIds.length === 0) return;
+      const selectedSet = new Set(selectedShapeIds);
+      const next = shapes.map((s) =>
+        selectedSet.has(s.id)
+          ? { ...s, [kind]: enabled ? (s[kind] ?? DEFAULT_SHADOW_STYLE) : null }
+          : s
+      );
+      commitShapeChange(next as Shape[]);
+    },
+    [shapes, selectedShapeIds, commitShapeChange]
+  );
+
+  const handleChangeShadow = useCallback(
+    (kind: 'dropShadow' | 'innerShadow', updates: Partial<ShadowStyle>, isFinal: boolean) => {
+      if (selectedShapeIds.length === 0) return;
+      const selectedSet = new Set(selectedShapeIds);
+      const next = shapes.map((s) => {
+        if (!selectedSet.has(s.id)) return s;
+        const current = s[kind] ?? DEFAULT_SHADOW_STYLE;
+        return { ...s, [kind]: { ...current, ...updates } };
+      });
+      if (isFinal) {
+        commitShapeChange(next as Shape[]);
+      } else {
+        setShapes(next as Shape[]);
+      }
+    },
+    [shapes, selectedShapeIds, commitShapeChange]
   );
 
   // -------------------------------------------------------------------------
@@ -566,6 +635,31 @@ export default function IsometricCanvas({
     [selectedShapeIds, shapes, commitShapeChange]
   );
 
+  // 3b. Change stroke color / width of selected shapes
+  const handleChangeStrokeColor = useCallback(
+    (color: string) => {
+      if (selectedShapeIds.length === 0) return;
+      const selectedSet = new Set(selectedShapeIds);
+      const nextShapes = shapes.map((s) =>
+        selectedSet.has(s.id) ? { ...s, strokeColor: color } : s
+      );
+      commitShapeChange(nextShapes);
+    },
+    [selectedShapeIds, shapes, commitShapeChange]
+  );
+
+  const handleChangeStrokeWidth = useCallback(
+    (width: number) => {
+      if (selectedShapeIds.length === 0) return;
+      const selectedSet = new Set(selectedShapeIds);
+      const nextShapes = shapes.map((s) =>
+        selectedSet.has(s.id) ? { ...s, strokeWidth: Math.max(0, width) } : s
+      );
+      commitShapeChange(nextShapes);
+    },
+    [selectedShapeIds, shapes, commitShapeChange]
+  );
+
   // 4. Reset view & Zoom controls
   const handleResetView = useCallback(() => {
     setPan({ x: 0, y: 0 });
@@ -682,12 +776,14 @@ export default function IsometricCanvas({
       }
 
       isDraggingRef.current = false;
-      setMarquee({
+      const initialMarquee = {
         startX: canvasX,
         startY: canvasY,
         currentX: canvasX,
         currentY: canvasY,
-      });
+      };
+      marqueeRef.current = initialMarquee;
+      setMarquee(initialMarquee);
 
       updateDragState({
         type: 'marquee-select',
@@ -722,6 +818,9 @@ export default function IsometricCanvas({
         const canvasX = (svgPoint.x - origin.x - pan.x) / zoom + origin.x;
         const canvasY = (svgPoint.y - origin.y - pan.y) / zoom + origin.y;
 
+        if (marqueeRef.current) {
+          marqueeRef.current = { ...marqueeRef.current, currentX: canvasX, currentY: canvasY };
+        }
         setMarquee((prev) =>
           prev ? { ...prev, currentX: canvasX, currentY: canvasY } : null
         );
@@ -829,12 +928,13 @@ export default function IsometricCanvas({
 
       // 1. Marquee selection completion
       if (activeDrag && activeDrag.type === 'marquee-select') {
-        if (marquee && isDraggingRef.current) {
+        const finalMarquee = marqueeRef.current;
+        if (finalMarquee && isDraggingRef.current) {
           const mRect = {
-            x1: marquee.startX,
-            y1: marquee.startY,
-            x2: marquee.currentX,
-            y2: marquee.currentY,
+            x1: finalMarquee.startX,
+            y1: finalMarquee.startY,
+            x2: finalMarquee.currentX,
+            y2: finalMarquee.currentY,
           };
 
           const intersectingIds: string[] = [];
@@ -853,6 +953,7 @@ export default function IsometricCanvas({
             return intersectingIds;
           });
         }
+        marqueeRef.current = null;
         setMarquee(null);
       }
 
@@ -967,27 +1068,47 @@ export default function IsometricCanvas({
     getClientWorldPoint,
     updateDragState,
     pan,
-    marquee,
     projectedShapes,
     origin,
   ]);
 
-  // 10. Mouse Wheel Zoom centered on cursor
-  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
-    e.preventDefault();
-    const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-    const newZoom = Math.min(3.5, Math.max(0.4, Math.round(zoom * zoomFactor * 100) / 100));
+  // 10. Trackpad & Wheel Navigation — mirrors Figma:
+  //     - Two-finger trackpad scroll (or a plain mouse wheel) pans the canvas.
+  //     - Pinch-to-zoom on a trackpad (and Cmd/Ctrl + wheel) zooms centered on the cursor.
+  //     Attached as a native, non-passive listener so preventDefault() actually
+  //     stops the browser page from scrolling/zooming during the gesture —
+  //     React's onWheel is passive by default and can't do this reliably.
+  useEffect(() => {
+    const svgEl = svgRef.current;
+    if (!svgEl) return;
 
-    if (newZoom !== zoom && svgRef.current) {
-      const svgPoint = clientToSvgPoint(e.clientX, e.clientY, svgRef.current);
-      const newPanX = svgPoint.x - (svgPoint.x - pan.x - origin.x) * (newZoom / zoom) - origin.x;
-      const newPanY = svgPoint.y - (svgPoint.y - pan.y - origin.y) * (newZoom / zoom) - origin.y;
+    const onWheelNative = (e: WheelEvent) => {
+      e.preventDefault();
 
-      setZoom(newZoom);
-      setPan({ x: newPanX, y: newPanY });
-      saveCanvasStateDebounced(shapes, { pan: { x: newPanX, y: newPanY }, zoom: newZoom });
-    }
-  };
+      if (e.ctrlKey || e.metaKey) {
+        const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
+        const newZoom = Math.min(3.5, Math.max(0.4, Math.round(zoom * zoomFactor * 100) / 100));
+
+        if (newZoom !== zoom) {
+          const svgPoint = clientToSvgPoint(e.clientX, e.clientY, svgEl);
+          const newPanX = svgPoint.x - (svgPoint.x - pan.x - origin.x) * (newZoom / zoom) - origin.x;
+          const newPanY = svgPoint.y - (svgPoint.y - pan.y - origin.y) * (newZoom / zoom) - origin.y;
+
+          setZoom(newZoom);
+          setPan({ x: newPanX, y: newPanY });
+          saveCanvasStateDebounced(shapes, { pan: { x: newPanX, y: newPanY }, zoom: newZoom });
+        }
+        return;
+      }
+
+      const newPan = { x: pan.x - e.deltaX, y: pan.y - e.deltaY };
+      setPan(newPan);
+      saveCanvasStateDebounced(shapes, { pan: newPan, zoom });
+    };
+
+    svgEl.addEventListener('wheel', onWheelNative, { passive: false });
+    return () => svgEl.removeEventListener('wheel', onWheelNative);
+  }, [zoom, pan, shapes, origin]);
 
   // 11. Keyboard shortcuts (Undo, Redo, Duplicate, Copy, Paste, Nudge, Z-Order, Tools, Delete)
   useEffect(() => {
@@ -1105,69 +1226,41 @@ export default function IsometricCanvas({
 
   return (
     <div className="relative w-full h-full min-h-screen bg-[#ffffff] flex flex-col font-sans select-none overflow-hidden">
-      {/* Floating Toolbar */}
-      <CanvasToolbar
-        toolMode={toolMode}
-        onSetToolMode={setToolMode}
-        selectedShapes={selectedShapes}
-        onDeleteSelected={handleDeleteSelected}
-        onResetView={handleResetView}
-        onZoomIn={handleZoomIn}
-        onZoomOut={handleZoomOut}
-        zoomLevel={zoom}
-        activeColor={activeColor}
-        onChangeColor={handleChangeColor}
-        showGrid={showGrid}
-        onToggleGrid={() => setShowGrid(!showGrid)}
+      <TopBar
         onExportSvg={handleExportSvg}
         onExportPng={handleExportPng}
         isExporting={isExporting}
-        canUndo={canUndo}
-        canRedo={canRedo}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onClearCanvas={handleClearCanvas}
         hasShapes={shapes.length > 0}
-        isLayersOpen={isLayersOpen}
-        onToggleLayers={() => setIsLayersOpen(!isLayersOpen)}
       />
 
-      {/* Layers Panel */}
-      <LayersPanel
-        shapes={shapes}
-        selectedShapeIds={selectedShapeIds}
-        onSelectShape={handleSelectShape}
-        onMoveLayer={handleMoveLayer}
-        onBringForward={handleBringForward}
-        onSendBackward={handleSendBackward}
-        onBringToFront={handleBringToFront}
-        onSendToBack={handleSendToBack}
-        onToggleVisibility={handleToggleVisibility}
-        onDeleteShape={handleDeleteShape}
-        isOpen={isLayersOpen}
-        onToggleOpen={() => setIsLayersOpen(!isLayersOpen)}
-      />
-
-      {/* Styling Panel (Active when shapes are selected) */}
-      {selectedShapes.length > 0 && (
-        <StylingPanel
-          selectedShapes={selectedShapes}
-          onChangeColor={handleChangeColor}
-          onChangeOpacity={handleChangeOpacity}
+      {/* Docked workspace: Layers rail | Canvas | Properties rail */}
+      <div className="flex-1 flex overflow-hidden">
+        <LayersPanel
+          shapes={shapes}
+          selectedShapeIds={selectedShapeIds}
+          onSelectShape={handleSelectShape}
+          onMoveLayer={handleMoveLayer}
+          onBringForward={handleBringForward}
+          onSendBackward={handleSendBackward}
+          onBringToFront={handleBringToFront}
+          onSendToBack={handleSendToBack}
+          onToggleVisibility={handleToggleVisibility}
+          onDeleteShape={handleDeleteShape}
+          isOpen={isLayersOpen}
+          onToggleOpen={() => setIsLayersOpen(!isLayersOpen)}
         />
-      )}
 
-      {/* Empty Canvas Hint when no shapes exist */}
-      {isHydrated && shapes.length === 0 && !toolMode.startsWith('place-') && (
-        <EmptyCanvasHint
-          onSetToolMode={setToolMode}
-          onAddSampleStarter={handleAddSampleStarter}
-        />
-      )}
+        <main className="relative flex-1 flex items-center justify-center bg-[#ffffff] overflow-hidden">
+          {/* Empty Canvas Hint when no shapes exist */}
+          {isHydrated && shapes.length === 0 && !toolMode.startsWith('place-') && (
+            <EmptyCanvasHint
+              onSetToolMode={setToolMode}
+              onAddSampleStarter={handleAddSampleStarter}
+            />
+          )}
 
-      {/* SVG Canvas */}
-      <main className="flex-1 w-full h-full flex items-center justify-center bg-[#ffffff]">
-        <svg
+          {/* SVG Canvas */}
+          <svg
           ref={svgRef}
           className={`w-full h-full max-w-full max-h-full ${
             toolMode.startsWith('place-')
@@ -1180,10 +1273,44 @@ export default function IsometricCanvas({
           preserveAspectRatio="xMidYMid meet"
           xmlns="http://www.w3.org/2000/svg"
           onPointerDown={handleCanvasPointerDown}
-          onWheel={handleWheel}
         >
           {/* Background capture surface */}
           <rect width={viewBoxWidth} height={viewBoxHeight} fill="#ffffff" />
+
+          {/* Per-shape Drop / Inner Shadow filter definitions */}
+          {shapesWithShadow.length > 0 && (
+            <defs>
+              {shapesWithShadow.map((s) => (
+                <filter key={`shadow-${s.id}`} id={`shadow-${s.id}`} x="-60%" y="-60%" width="220%" height="220%">
+                  {s.dropShadow && (
+                    <>
+                      <feGaussianBlur in="SourceAlpha" stdDeviation={s.dropShadow.blur} result="drop-blur" />
+                      <feOffset in="drop-blur" dx={s.dropShadow.offsetX} dy={s.dropShadow.offsetY} result="drop-offset" />
+                      <feFlood floodColor={s.dropShadow.color} floodOpacity={s.dropShadow.opacity} result="drop-color" />
+                      <feComposite in="drop-color" in2="drop-offset" operator="in" result="drop-layer" />
+                    </>
+                  )}
+                  {s.innerShadow && (
+                    <>
+                      <feComponentTransfer in="SourceAlpha" result="inner-mask">
+                        <feFuncA type="table" tableValues="1 0" />
+                      </feComponentTransfer>
+                      <feGaussianBlur in="inner-mask" stdDeviation={s.innerShadow.blur} result="inner-blur" />
+                      <feOffset in="inner-blur" dx={s.innerShadow.offsetX} dy={s.innerShadow.offsetY} result="inner-offset" />
+                      <feFlood floodColor={s.innerShadow.color} floodOpacity={s.innerShadow.opacity} result="inner-color" />
+                      <feComposite in="inner-color" in2="inner-offset" operator="in" result="inner-clip" />
+                      <feComposite in="inner-clip" in2="SourceAlpha" operator="in" result="inner-layer" />
+                    </>
+                  )}
+                  <feMerge>
+                    {s.dropShadow && <feMergeNode in="drop-layer" />}
+                    <feMergeNode in="SourceGraphic" />
+                    {s.innerShadow && <feMergeNode in="inner-layer" />}
+                  </feMerge>
+                </filter>
+              ))}
+            </defs>
+          )}
 
           {/* Viewport Transform Group (Pan & Zoom) */}
           <g
@@ -1210,12 +1337,16 @@ export default function IsometricCanvas({
               {projectedShapes.map((shape) => {
                 const isSelected = selectedShapeIds.includes(shape.id);
                 const shapeOpacity = shape.shapeData?.opacity ?? 1;
+                const hasShadow = shape.shapeData?.dropShadow || shape.shapeData?.innerShadow;
+                const strokeColor = shape.shapeData?.strokeColor ?? DEFAULT_STROKE_COLOR;
+                const strokeWidth = shape.shapeData?.strokeWidth ?? DEFAULT_STROKE_WIDTH;
 
                 return (
                   <g
                     key={shape.id}
                     id={shape.id}
                     opacity={shapeOpacity}
+                    filter={hasShadow ? `url(#shadow-${shape.id})` : undefined}
                     className="transition-opacity duration-150"
                     onPointerDown={(e) => handleShapePointerDown(e, shape.id)}
                     style={{ cursor: toolMode.startsWith('place-') ? 'crosshair' : 'move' }}
@@ -1226,12 +1357,8 @@ export default function IsometricCanvas({
                         key={face.id}
                         points={face.pointsString}
                         fill={face.fillColor}
-                        stroke={
-                          isSelected
-                            ? '#000000'
-                            : 'rgba(0, 0, 0, 0.18)'
-                        }
-                        strokeWidth={isSelected ? '2' : '1'}
+                        stroke={strokeColor}
+                        strokeWidth={strokeWidth}
                         strokeLinejoin="round"
                         strokeLinecap="round"
                         vectorEffect="non-scaling-stroke"
@@ -1300,35 +1427,44 @@ export default function IsometricCanvas({
               />
             )}
           </g>
-        </svg>
-      </main>
+          </svg>
 
-      {/* Floating Footer Status / Shortcuts Readout */}
-      <footer className="absolute bottom-4 left-4 right-4 z-20 flex flex-wrap items-center justify-between gap-4 p-2.5 bg-[#ffffff] rounded-full border border-[#e6e6e6] text-xs text-[#000000] shadow-xs">
-        <div className="flex items-center gap-3 text-[11px] font-mono tracking-[0.54px] uppercase">
-          <span className="font-semibold text-[#000000]">Shortcuts:</span>
-          <span>Shift+Click Multi</span>
-          <span>•</span>
-          <span>⌘D Duplicate</span>
-          <span>•</span>
-          <span>Arrows Nudge</span>
-          <span>•</span>
-          <span>[ / ] Layer</span>
-          <span>•</span>
-          <span>⌘Z Undo</span>
-        </div>
+          {/* Floating bottom toolbar */}
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-20">
+            <CanvasToolbar
+              toolMode={toolMode}
+              onSetToolMode={setToolMode}
+              selectedShapes={selectedShapes}
+              onDeleteSelected={handleDeleteSelected}
+              onResetView={handleResetView}
+              onZoomIn={handleZoomIn}
+              onZoomOut={handleZoomOut}
+              zoomLevel={zoom}
+              activeColor={activeColor}
+              onChangeColor={handleChangeColor}
+              showGrid={showGrid}
+              onToggleGrid={() => setShowGrid(!showGrid)}
+              canUndo={canUndo}
+              canRedo={canRedo}
+              onUndo={handleUndo}
+              onRedo={handleRedo}
+              onClearCanvas={handleClearCanvas}
+              hasShapes={shapes.length > 0}
+            />
+          </div>
+        </main>
 
-        {/* Live Coordinate readout */}
-        <div className="flex items-center gap-3 text-[#000000]/70 font-mono text-[11px] tracking-[0.54px] uppercase">
-          {mouseWorldPos && (
-            <span>
-              X:{Math.round(mouseWorldPos.x)} Y:{Math.round(mouseWorldPos.y)}
-            </span>
-          )}
-          <span>Selected: {selectedShapeIds.length}</span>
-          <span className="text-[#000000] font-semibold">✓ Studio Engine</span>
-        </div>
-      </footer>
+        <StylingPanel
+          selectedShapes={selectedShapes}
+          onChangeColor={handleChangeColor}
+          onChangeOpacity={handleChangeOpacity}
+          onUpdateShape={handleUpdateShape}
+          onToggleShadow={handleToggleShadow}
+          onChangeShadow={handleChangeShadow}
+          onChangeStrokeColor={handleChangeStrokeColor}
+          onChangeStrokeWidth={handleChangeStrokeWidth}
+        />
+      </div>
     </div>
   );
 }

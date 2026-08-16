@@ -73,25 +73,24 @@ export default function LayersPanel({
 
   if (!isOpen) {
     return (
-      <button
-        onClick={onToggleOpen}
-        title="Open Layers Panel (L)"
-        className="absolute top-20 right-4 z-20 px-3.5 py-2 bg-[#ffffff] rounded-full border border-[#e6e6e6] shadow-sm text-[#000000] hover:bg-[#f7f7f5] transition-all flex items-center gap-2 group"
-      >
-        <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="#000000" strokeWidth="2">
-          <polygon points="12 2 2 7 12 12 22 7 12 2" />
-          <polyline points="2 17 12 22 22 17" />
-          <polyline points="2 12 12 17 22 12" />
-        </svg>
-        <span className="text-xs font-mono font-medium tracking-[0.54px] uppercase">
-          Layers ({shapes.length})
-        </span>
-      </button>
+      <aside className="h-full w-12 shrink-0 bg-[#ffffff] border-r border-[#e6e6e6] flex flex-col items-center pt-3">
+        <button
+          onClick={onToggleOpen}
+          title="Open Layers Panel (L)"
+          className="p-2 rounded-full text-[#000000] hover:bg-[#f7f7f5] transition-all"
+        >
+          <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="#000000" strokeWidth="2">
+            <polygon points="12 2 2 7 12 12 22 7 12 2" />
+            <polyline points="2 17 12 22 22 17" />
+            <polyline points="2 12 12 17 22 12" />
+          </svg>
+        </button>
+      </aside>
     );
   }
 
   return (
-    <aside className="absolute top-20 right-4 bottom-16 z-20 w-72 bg-[#ffffff] rounded-2xl border border-[#e6e6e6] shadow-md flex flex-col overflow-hidden animate-in fade-in slide-in-from-right-4 duration-200">
+    <aside className="h-full w-64 shrink-0 bg-[#ffffff] border-r border-[#e6e6e6] flex flex-col overflow-hidden">
       {/* Panel Header */}
       <div className="p-3.5 border-b border-[#e6e6e6] flex items-center justify-between bg-[#f7f7f5]">
         <div className="flex items-center gap-2">
@@ -171,7 +170,7 @@ export default function LayersPanel({
       {/* Layers List (Topmost shape first) */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1 divide-y divide-[#f1f1f1]">
         {displayShapes.length === 0 ? (
-          <div className="p-8 text-center text-xs font-mono uppercase tracking-[0.54px] text-[#000000]/40">
+          <div className="p-8 text-center text-xs font-mono uppercase tracking-[0.54px] text-[#666666]">
             No shapes on canvas
           </div>
         ) : (
@@ -203,7 +202,7 @@ export default function LayersPanel({
                   {/* Reorder drag dots */}
                   <span
                     className={`cursor-grab text-[10px] shrink-0 ${
-                      isSelected ? 'text-white/60' : 'text-[#000000]/30 group-hover:text-[#000000]/70'
+                      isSelected ? 'text-white/60' : 'text-[#999999] group-hover:text-[#000000]/70'
                     }`}
                   >
                     ⋮⋮

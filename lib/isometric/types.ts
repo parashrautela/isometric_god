@@ -65,6 +65,14 @@ export interface ShadingOptions {
 
 export type ShapeType = 'cuboid' | 'cylinder' | 'prism';
 
+export interface ShadowStyle {
+  color: string;    // Hex flood color
+  opacity: number;  // 0 to 1
+  blur: number;     // Gaussian blur stdDeviation in px
+  offsetX: number;
+  offsetY: number;
+}
+
 export interface BaseShape {
   id: string;
   name: string;
@@ -74,6 +82,10 @@ export interface BaseShape {
   opacity?: number;  // Shape opacity (0 to 1, default 1)
   visible?: boolean; // Layer visibility (default: true)
   locked?: boolean;  // Layer lock state (default: false)
+  dropShadow?: ShadowStyle | null;  // Outer drop shadow (default: none)
+  innerShadow?: ShadowStyle | null; // Inner shadow (default: none)
+  strokeColor?: string; // Face outline color (default: a faint hairline)
+  strokeWidth?: number; // Face outline width in px (default: 1)
 }
 
 export interface CuboidShape extends BaseShape {
