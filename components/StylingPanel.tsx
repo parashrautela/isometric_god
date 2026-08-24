@@ -57,7 +57,7 @@ function NumberField({
 
   return (
     <label className="flex flex-col gap-1">
-      <span className="text-[10px] font-mono uppercase tracking-[0.54px] text-[#595959]">{label}</span>
+      <span className="text-[11px] font-medium text-[#595959]">{label}</span>
       <input
         type="number"
         value={draft}
@@ -88,7 +88,7 @@ function ShadowSection({
   return (
     <div className="flex flex-col gap-1.5 pt-1 border-t border-[#f1f1f1]">
       <div className="flex items-center justify-between pt-3">
-        <span className="text-[11px] font-mono uppercase tracking-[0.54px] text-[#000000]/60">{label}</span>
+        <span className="text-[11px] font-medium text-[#000000]">{label}</span>
         <button
           onClick={() => onToggle(!enabled)}
           role="switch"
@@ -106,7 +106,7 @@ function ShadowSection({
           <div className="grid grid-cols-2 gap-2">
             <NumberField label="Blur" value={shadow.blur} onCommit={(v) => onChange({ blur: Math.max(0, v) }, true)} />
             <label className="flex flex-col gap-1">
-              <span className="text-[10px] font-mono uppercase tracking-[0.54px] text-[#595959]">Color</span>
+              <span className="text-[11px] font-medium text-[#595959]">Color</span>
               <div className="flex items-center gap-1.5 px-2 py-1 bg-[#f7f7f5] border border-[#e6e6e6] rounded-md">
                 <input
                   type="color"
@@ -122,7 +122,7 @@ function ShadowSection({
             <NumberField label="Offset X" value={shadow.offsetX} onCommit={(v) => onChange({ offsetX: v }, true)} />
             <NumberField label="Offset Y" value={shadow.offsetY} onCommit={(v) => onChange({ offsetY: v }, true)} />
           </div>
-          <div className="flex items-center justify-between text-[11px] font-mono uppercase tracking-[0.54px] text-[#000000]/60">
+          <div className="flex items-center justify-between text-[11px] font-medium text-[#000000]">
             <span>Opacity</span>
             <span className="text-[10px] text-[#000000] font-semibold">{Math.round(shadow.opacity * 100)}%</span>
           </div>
@@ -159,7 +159,7 @@ function ColorField({
   return (
     <div className="flex flex-col gap-1.5 pt-1 border-t border-[#f1f1f1] relative">
       <div className="flex items-center justify-between pt-3">
-        <span className="text-[11px] font-mono uppercase tracking-[0.54px] text-[#000000]/60">{label}</span>
+        <span className="text-[11px] font-medium text-[#000000]">{label}</span>
         {hex ? (
           <span className="text-[10px] lowercase text-[#000000]">#{hex}</span>
         ) : (
@@ -251,22 +251,27 @@ export default function StylingPanel({
   return (
     <aside className="h-full w-72 shrink-0 bg-[#ffffff] border-l border-[#e6e6e6] flex flex-col overflow-y-auto">
       <div className="p-3.5 border-b border-[#e6e6e6] bg-[#f7f7f5]">
-        <span className="text-xs font-mono uppercase tracking-[0.54px] font-semibold text-[#000000]">
+        <span className="text-xs font-semibold text-[#000000]">
           Properties
         </span>
       </div>
 
       {selectedShapes.length === 0 ? (
-        <div className="flex-1 flex items-center justify-center p-6 text-center">
-          <span className="text-xs font-mono uppercase tracking-[0.54px] text-[#666666]">
-            Select a shape to edit properties
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center gap-1.5">
+          <span className="text-xs font-medium text-[#000000]">
+            Select an object to edit its properties
+          </span>
+          <span className="text-[11px] text-[#595959] leading-relaxed">
+            Click an object on the canvas or select a layer.
+            <br />
+            Shift-click to select multiple.
           </span>
         </div>
       ) : (
         <div className="p-3.5 flex flex-col gap-4">
           {/* Name */}
           <div className="flex flex-col gap-1.5">
-            <span className="text-[10px] font-mono uppercase tracking-[0.54px] text-[#595959]">Name</span>
+            <span className="text-[11px] font-medium text-[#595959]">Name</span>
             {single ? (
               <input
                 type="text"
@@ -286,7 +291,7 @@ export default function StylingPanel({
               />
             ) : (
               <div className="w-full px-2.5 py-1.5 text-xs italic bg-[#f7f7f5] border border-[#e6e6e6] rounded-md text-[#666666]">
-                {selectedShapes.length} Selected
+                {selectedShapes.length} selected
               </div>
             )}
           </div>
@@ -294,7 +299,7 @@ export default function StylingPanel({
           {/* Transform */}
           {single && (
             <div className="flex flex-col gap-1.5 pt-1 border-t border-[#f1f1f1]">
-              <span className="text-[11px] font-mono uppercase tracking-[0.54px] text-[#000000]/60 pt-3">Transform</span>
+              <span className="text-[11px] font-medium text-[#000000] pt-3">Transform</span>
               <div className="grid grid-cols-3 gap-2">
                 <NumberField label="X" value={single.position.x} onCommit={(v) => onUpdateShape(single.id, { position: { ...single.position, x: v } })} />
                 <NumberField label="Y" value={single.position.y} onCommit={(v) => onUpdateShape(single.id, { position: { ...single.position, y: v } })} />
@@ -306,7 +311,7 @@ export default function StylingPanel({
           {/* Size */}
           {single && (
             <div className="flex flex-col gap-1.5 pt-1 border-t border-[#f1f1f1]">
-              <span className="text-[11px] font-mono uppercase tracking-[0.54px] text-[#000000]/60 pt-3">Size</span>
+              <span className="text-[11px] font-medium text-[#000000] pt-3">Size</span>
               <div className="grid grid-cols-3 gap-2">
                 {single.type === 'cylinder' ? (
                   <NumberField label="Radius" value={single.radius} onCommit={(v) => onUpdateShape(single.id, { radius: Math.max(15, v) })} />
@@ -342,19 +347,19 @@ export default function StylingPanel({
 
           {/* Shadows */}
           <ShadowSection
-            label="Drop Shadow"
+            label="Drop shadow"
             shadow={selectedShapes[0].dropShadow}
             onToggle={(enabled) => onToggleShadow('dropShadow', enabled)}
             onChange={(updates, isFinal) => onChangeShadow('dropShadow', updates, isFinal)}
           />
           <ShadowSection
-            label="Inner Shadow"
+            label="Inner shadow"
             shadow={selectedShapes[0].innerShadow}
             onToggle={(enabled) => onToggleShadow('innerShadow', enabled)}
             onChange={(updates, isFinal) => onChangeShadow('innerShadow', updates, isFinal)}
           />
 
-          <div className="pt-3 border-t border-[#f1f1f1] text-[10px] font-mono uppercase tracking-[0.54px] text-[#666666] flex items-center justify-between">
+          <div className="pt-3 border-t border-[#f1f1f1] text-[10px] font-mono text-[#666666] flex items-center justify-between">
             <span>⌘D Duplicate</span>
             <span>⌘C / ⌘V Copy</span>
           </div>

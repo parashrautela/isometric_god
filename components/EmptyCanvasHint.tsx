@@ -33,11 +33,11 @@ export default function EmptyCanvasHint({
         </div>
 
         {/* Eyebrow & Title */}
-        <span className="text-[11px] font-mono uppercase tracking-[0.54px] text-[#000000]/60 mb-1">
-          Isometric Studio
+        <span className="text-[11px] font-mono uppercase tracking-[0.54px] text-[#595959] mb-1">
+          Isometric God
         </span>
         <h2 className="text-xl font-semibold text-[#000000] mb-2 tracking-tight">
-          Your Canvas is Ready
+          Your canvas is ready
         </h2>
         <p className="text-xs text-[#000000]/70 mb-6 leading-relaxed max-w-sm">
           Place 3D cuboids, cylinders, and prisms with authentic 30° projection, or load a curated isometric diorama.

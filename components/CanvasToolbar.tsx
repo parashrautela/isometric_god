@@ -8,7 +8,10 @@ interface CanvasToolbarProps {
   onSetToolMode: (mode: ToolMode) => void;
   selectedShapes: Shape[];
   onDeleteSelected: () => void;
-  onResetView: () => void;
+  onFitToArtwork: () => void;
+  onFitToSelection: () => void;
+  onResetZoom100: () => void;
+  hasSelection: boolean;
   onZoomIn: () => void;
   onZoomOut: () => void;
   zoomLevel: number;
@@ -108,7 +111,10 @@ export default function CanvasToolbar({
   onSetToolMode,
   selectedShapes,
   onDeleteSelected,
-  onResetView,
+  onFitToArtwork,
+  onFitToSelection,
+  onResetZoom100,
+  hasSelection,
   onZoomIn,
   onZoomOut,
   zoomLevel,
@@ -128,6 +134,14 @@ export default function CanvasToolbar({
   const [lastShapeTool, setLastShapeTool] = useState<ToolMode>('place-cuboid');
   const [prevToolMode, setPrevToolMode] = useState(toolMode);
 
+  // Fit menu state
+  const [fitMenuOpen, setFitMenuOpen] = useState(false);
+  const fitMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // Clear confirmation state
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   if (prevToolMode !== toolMode) {
     setPrevToolMode(toolMode);
     if (toolMode.startsWith('place-')) {
@@ -140,10 +154,37 @@ export default function CanvasToolbar({
       if (shapeMenuRef.current && !shapeMenuRef.current.contains(e.target as Node)) {
         setShapeMenuOpen(false);
       }
+      if (fitMenuRef.current && !fitMenuRef.current.contains(e.target as Node)) {
+        setFitMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  // Auto-dismiss clear confirmation after 3 seconds
+  useEffect(() => {
+    if (confirmingClear) {
+      clearTimerRef.current = setTimeout(() => {
+        setConfirmingClear(false);
+      }, 3000);
+      return () => {
+        if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+      };
+    }
+  }, [confirmingClear]);
+
+  const handleClearClick = () => {
+    if (confirmingClear) {
+      // Second click — actually clear
+      setConfirmingClear(false);
+      if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
+      onClearCanvas();
+    } else {
+      // First click — enter confirmation state
+      setConfirmingClear(true);
+    }
+  };
 
   const activeShapeTool = SHAPE_TOOLS.find((t) => t.mode === lastShapeTool) ?? SHAPE_TOOLS[0];
 
@@ -265,22 +306,67 @@ export default function CanvasToolbar({
         </svg>
       </ToolButton>
 
-      <ToolButton onClick={onResetView} title="Reset Pan and Zoom (0)">
-        <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
-          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-          <path d="M3 3v5h5" />
-        </svg>
-      </ToolButton>
+      {/* Fit dropdown */}
+      <div className="relative" ref={fitMenuRef}>
+        <ToolButton
+          onClick={() => setFitMenuOpen((o) => !o)}
+          title="Fit & Zoom Options"
+        >
+          <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+            <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+          </svg>
+        </ToolButton>
+
+        {fitMenuOpen && (
+          <div className="absolute bottom-full mb-2 right-0 w-48 bg-[#2c2c2c] rounded-xl shadow-lg border border-white/10 py-1.5 z-30 animate-in fade-in slide-in-from-bottom-1 duration-150">
+            <button
+              onClick={() => {
+                onFitToArtwork();
+                setFitMenuOpen(false);
+              }}
+              className="w-full text-left px-3 py-1.5 text-xs font-medium flex items-center justify-between text-[#e6e6e6] hover:bg-white/10 transition-colors"
+            >
+              <span>Fit Artwork</span>
+              <span className="text-[10px] text-white/40 font-mono">0</span>
+            </button>
+            <button
+              onClick={() => {
+                onFitToSelection();
+                setFitMenuOpen(false);
+              }}
+              disabled={!hasSelection}
+              className="w-full text-left px-3 py-1.5 text-xs font-medium flex items-center justify-between text-[#e6e6e6] hover:bg-white/10 transition-colors disabled:opacity-30 disabled:cursor-not-allowed"
+            >
+              <span>Fit Selection</span>
+            </button>
+            <div className="w-full h-px bg-white/10 my-1" />
+            <button
+              onClick={() => {
+                onResetZoom100();
+                setFitMenuOpen(false);
+              }}
+              className="w-full text-left px-3 py-1.5 text-xs font-medium flex items-center justify-between text-[#e6e6e6] hover:bg-white/10 transition-colors"
+            >
+              <span>100%</span>
+              <span className="text-[10px] text-white/40 font-mono">1</span>
+            </button>
+          </div>
+        )}
+      </div>
 
       {hasShapes && (
         <>
           <Divider />
           <button
-            onClick={onClearCanvas}
-            title="Clear all shapes from canvas"
-            className="px-2.5 py-1.5 text-xs font-medium text-[#e6e6e6]/70 hover:text-[#e6e6e6] hover:bg-white/10 rounded-lg transition-colors"
+            onClick={handleClearClick}
+            title={confirmingClear ? 'Click again to confirm' : 'Clear all shapes from canvas'}
+            className={`px-2.5 py-1.5 text-xs font-medium rounded-lg transition-all ${
+              confirmingClear
+                ? 'bg-red-500/20 text-red-400 ring-1 ring-red-500/40 hover:bg-red-500/30'
+                : 'text-[#e6e6e6]/70 hover:text-[#e6e6e6] hover:bg-white/10'
+            }`}
           >
-            Clear
+            {confirmingClear ? 'Confirm Clear?' : 'Clear Canvas'}
           </button>
         </>
       )}

@@ -2,8 +2,8 @@ import IsometricCanvas from '@/components/IsometricCanvas';
 import { Metadata } from 'next';
 
 export const metadata: Metadata = {
-  title: 'Isometric Canvas — Phase 1 Projection & Rendering',
-  description: 'Isometric projection engine, pure vector SVG rendering, and HSL lighting model.',
+  title: 'Isometric God',
+  description: 'AI-native isometric illustration canvas — place, style, and export editable isometric scenes.',
 };
 
 export default function Home() {
